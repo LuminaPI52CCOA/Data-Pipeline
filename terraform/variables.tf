@@ -26,6 +26,12 @@ variable "bucket_silver_name" {
   description = "Nome do Bucket S3 da camada Silver"
 }
 
+variable "bucket_gold_name" {
+  type        = string
+  default     = ""
+  description = "Nome do Bucket S3 da camada Gold"
+}
+
 variable "script_bucket_id" {
   type        = string
   description = "ID do Bucket S3 onde o script Python do Glue sera armazenado"

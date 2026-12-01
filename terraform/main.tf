@@ -98,11 +98,16 @@ resource "aws_glue_job" "job" {
     python_version  = "3"
   }
 
-  default_arguments = {
-    "--JOB_NAME"      = "${var.project_name}-bronze-to-silver-${var.environment}"
-    "--BUCKET_BRONZE" = "s3://${var.bucket_bronze_name}"
-    "--BUCKET_SILVER" = "s3://${var.bucket_silver_name}"
-  }
+  default_arguments = merge(
+    {
+      "--JOB_NAME"      = "${var.project_name}-bronze-to-silver-${var.environment}"
+      "--BUCKET_BRONZE" = "s3://${var.bucket_bronze_name}"
+      "--BUCKET_SILVER" = "s3://${var.bucket_silver_name}"
+    },
+    var.bucket_gold_name != "" ? {
+      "--BUCKET_GOLD" = "s3://${var.bucket_gold_name}"
+    } : {}
+  )
 
   glue_version      = var.glue_version
   worker_type       = var.worker_type
