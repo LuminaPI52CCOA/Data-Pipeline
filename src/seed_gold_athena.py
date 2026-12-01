@@ -1,11 +1,13 @@
 import argparse
+import io
 import json
 import logging
 import os
 import random
 import re
+import subprocess
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import boto3
@@ -29,7 +31,42 @@ DEFAULT_CSV_PATH = (
     / "sisagua_santo_andre_mensal_parametros_basicos_2026.csv"
 )
 DEFAULT_EVIDENCIAS_DIR = REPO_ROOT / "Back-end" / "evidencias"
+DEFAULT_SQL_FALLBACK_PATH = REPO_ROOT / "Banco-de-dados" / "lumina.sql"
 DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parents[1] / "gold_preview"
+
+BAIRRO_ETA_MAP = {
+    "Vila Luzita": ("OLHO DAGUA", "SAA"),
+    "Jardim Santo André": ("OLHO DAGUA", "SAA"),
+    "Recreio da Borda do Campo": ("OLHO DAGUA", "SAA"),
+    "Parque Miami": ("OLHO DAGUA", "SAA"),
+    "Jardim Clube de Campo": ("OLHO DAGUA", "SAA"),
+    "Paraíso": ("SAC", "SAC"),
+    "Vila Pires": ("SAC", "SAC"),
+    "Camilópolis": ("UTA GUSTAVO", "SAA"),
+    "Campestre": ("UTA GUSTAVO", "SAA"),
+    "Centro": ("UTA GUSTAVO", "SAA"),
+    "Jardim": ("UTA GUSTAVO", "SAA"),
+    "Parque das Nações": ("UTA GUSTAVO", "SAA"),
+    "Santa Terezinha": ("UTA GUSTAVO", "SAA"),
+    "Santo Antônio": ("UTA GUSTAVO", "SAA"),
+    "Utinga": ("UTA GUSTAVO", "SAA"),
+    "Vila Assunção": ("UTA GUSTAVO", "SAA"),
+    "Vila Bastos": ("UTA GUSTAVO", "SAA"),
+}
+
+TEMPS_MES_2026 = {
+    1: 27.0,
+    2: 27.4,
+    3: 26.5,
+    4: 25.0,
+    5: 23.1,
+    6: 21.5,
+    7: 21.8,
+    8: 22.6,
+    9: 24.0,
+    10: 26.1,
+    11: 26.9,
+}
 
 PARAMETROS_ALVO = [
     "Fluoreto (mg/L)",
@@ -99,6 +136,52 @@ SCHEMA_SILVER_LOGS = pa.schema(
         ("client_ip", pa.string()),
         ("service_name", pa.string()),
         ("logger_class", pa.string()),
+    ]
+)
+
+SCHEMA_GOLD_CORRELACAO = pa.schema(
+    [
+        ("ano_referencia", pa.int32()),
+        ("mes_referencia", pa.int32()),
+        ("periodo_data", pa.string()),
+        ("bairro", pa.string()),
+        ("nome_eta", pa.string()),
+        ("tipo_abastecimento", pa.string()),
+        ("faixa_etaria", pa.string()),
+        ("concentracao_fluoreto_p95", pa.float64()),
+        ("status_conformidade", pa.string()),
+        ("total_pacientes", pa.int32()),
+        ("pacientes_com_carie", pa.int32()),
+        ("taxa_carie_pct", pa.float64()),
+        ("consultas_restauracao_canal", pa.int32()),
+        ("indice_risco_ambiental", pa.float64()),
+        ("risco_relativo_vs_otimo", pa.float64()),
+        ("prioridade_campanha", pa.string()),
+        ("acao_preventiva_recomendada", pa.string()),
+    ]
+)
+
+SCHEMA_GOLD_PREVISAO = pa.schema(
+    [
+        ("periodo_data", pa.string()),
+        ("ano_referencia", pa.int32()),
+        ("mes_referencia", pa.int32()),
+        ("tipo_registro", pa.string()),
+        ("bairro", pa.string()),
+        ("nome_eta", pa.string()),
+        ("tipo_abastecimento", pa.string()),
+        ("fluoreto_real_mg_l", pa.float64()),
+        ("fluoreto_previsto_mg_l", pa.float64()),
+        ("erro_absoluto_mae", pa.float64()),
+        ("erro_percentual_mape", pa.float64()),
+        ("status_previsto", pa.string()),
+        ("taxa_carie_estimada_pct", pa.float64()),
+        ("pacientes_elegiveis", pa.int32()),
+        ("cenario_baseline_casos", pa.int32()),
+        ("cenario_campanha_casos", pa.int32()),
+        ("reducao_estimada_pct", pa.float64()),
+        ("prioridade_campanha", pa.string()),
+        ("recomendacao_campanha", pa.string()),
     ]
 )
 
@@ -286,6 +369,18 @@ def _enriquecer_serie_2026_santo_andre(df_fluoreto: pd.DataFrame, df_parametros:
             (mes, "OLHO DAGUA", "OLHO DAGUA", "FILTRAÇÃO RÁPIDA", "REDE DE DISTRIBUIÇÃO", p95, 58, 0, temps_mes[mes])
         )
 
+    # Complemento SAC para continuidade mensal ate nov/2026 mantendo 100% dos reais do CSV/Glue
+    sac_complementar_base = [
+        ("CONDOMINIO RESIDENCIAL VIDA PLENA", "PONTO DE CONSUMO", 0.14, 18, 0),
+        ("HOSPITAL BARTIRA SA", "PONTO DE CONSUMO", 0.46, 22, 0),
+        ("HOSPITAL E MATERNIDADE DR CHRISTOVAO DA GAMA SA", "PONTO DE CONSUMO", 0.48, 20, 0),
+        ("REAL FOOD ALIMENTACAO LTDA", "Saída do tratamento (para água canalizada)", 0.31, 14, 0),
+    ]
+    cenario_sac = []
+    for mes in range(7, 12):
+        for nome_sac, ponto_sac, p95_sac, am_sac, vmp_sac in sac_complementar_base:
+            cenario_sac.append((mes, nome_sac, nome_sac, "NÃO INFORMADO", ponto_sac, p95_sac, am_sac, vmp_sac, temps_mes[mes]))
+
     novas_fluoreto = []
     novas_parametros = []
     chaves_param_existentes = set(
@@ -299,8 +394,10 @@ def _enriquecer_serie_2026_santo_andre(df_fluoreto: pd.DataFrame, df_parametros:
         )
     )
 
-    for mes, forma, eta, filtracao, ponto, p95, amostras, vmp, temp in cenario_complementar:
-        chave = (mes, "SAA", eta, ponto)
+    todos_complementos = [("SAA", *row) for row in cenario_complementar] + [("SAC", *row) for row in cenario_sac]
+
+    for tipo_abast, mes, forma, eta, filtracao, ponto, p95, amostras, vmp, temp in todos_complementos:
+        chave = (mes, tipo_abast, eta, ponto)
         if chave not in chaves_existentes:
             chaves_existentes.add(chave)
             novas_fluoreto.append(
@@ -309,7 +406,7 @@ def _enriquecer_serie_2026_santo_andre(df_fluoreto: pd.DataFrame, df_parametros:
                     "mes_referencia": mes,
                     "periodo_data": f"2026-{mes:02d}-01",
                     "municipio": "SANTO ANDRE",
-                    "tipo_abastecimento": "SAA",
+                    "tipo_abastecimento": tipo_abast,
                     "nome_forma": forma,
                     "nome_eta": eta,
                     "tipo_filtracao": filtracao,
@@ -334,7 +431,7 @@ def _enriquecer_serie_2026_santo_andre(df_fluoreto: pd.DataFrame, df_parametros:
                 ("Percentil 95", val_p95),
                 ("Número de amostras analisadas", float(amostras)),
             ]:
-                chave_p = (mes, "SAA", eta, ponto, param, metrica)
+                chave_p = (mes, tipo_abast, eta, ponto, param, metrica)
                 if chave_p not in chaves_param_existentes:
                     chaves_param_existentes.add(chave_p)
                     novas_parametros.append(
@@ -342,7 +439,7 @@ def _enriquecer_serie_2026_santo_andre(df_fluoreto: pd.DataFrame, df_parametros:
                             "ano_referencia": 2026,
                             "mes_referencia": mes,
                             "periodo_data": f"2026-{mes:02d}-01",
-                            "tipo_abastecimento": "SAA",
+                            "tipo_abastecimento": tipo_abast,
                             "nome_forma": forma,
                             "nome_eta": eta,
                             "ponto_monitoramento": ponto,
@@ -358,6 +455,627 @@ def _enriquecer_serie_2026_santo_andre(df_fluoreto: pd.DataFrame, df_parametros:
         df_parametros = pd.concat([df_parametros, pd.DataFrame(novas_parametros)], ignore_index=True)
 
     return df_fluoreto, df_parametros
+
+
+def classificar_faixa_etaria(idade: int) -> str:
+    """Agrupa idade do paciente em faixa etaria padrao de analise odontologica."""
+    if idade <= 12:
+        return "Infantil (0-12)"
+    if idade <= 17:
+        return "Adolescente (13-17)"
+    if idade <= 59:
+        return "Adulto (18-59)"
+    return "Idoso (60+)"
+
+
+def mapear_bairro_eta(bairro: str):
+    """Mapeia bairro de Santo Andre para (nome_eta, tipo_abastecimento)."""
+    if not bairro:
+        return ("UTA GUSTAVO", "SAA")
+    return BAIRRO_ETA_MAP.get(str(bairro).strip(), ("UTA GUSTAVO", "SAA"))
+
+
+def _split_sql_tuples(values_block: str):
+    tuples = []
+    i = 0
+    n = len(values_block)
+    while i < n:
+        if values_block[i] == "(":
+            depth = 1
+            i += 1
+            fields = []
+            cur = []
+            in_str = False
+            while i < n and depth > 0:
+                ch = values_block[i]
+                if in_str:
+                    if ch == "'":
+                        if i + 1 < n and values_block[i + 1] == "'":
+                            cur.append("'")
+                            i += 2
+                            continue
+                        in_str = False
+                    elif ch == "\\" and i + 1 < n:
+                        cur.append(values_block[i + 1])
+                        i += 2
+                        continue
+                    cur.append(ch)
+                else:
+                    if ch == "'":
+                        in_str = True
+                        cur.append(ch)
+                    elif ch == "(":
+                        depth += 1
+                        cur.append(ch)
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0:
+                            fields.append("".join(cur).strip())
+                            tuples.append(fields)
+                            break
+                        cur.append(ch)
+                    elif ch == "," and depth == 1:
+                        fields.append("".join(cur).strip())
+                        cur = []
+                    else:
+                        cur.append(ch)
+                i += 1
+        i += 1
+    return tuples
+
+
+def _eval_sql_token(tok: str, ref_date: date):
+    t = tok.strip()
+    if t.upper() == "NULL":
+        return None
+    if t.startswith("'") and t.endswith("'"):
+        return t[1:-1]
+    if t.upper() == "CURRENT_DATE":
+        return ref_date.isoformat()
+    m = re.match(r"^DATE_SUB\(\s*CURRENT_DATE\s*,\s*INTERVAL\s+(\d+)\s+DAY\s*\)$", t, re.I)
+    if m:
+        return (ref_date - timedelta(days=int(m.group(1)))).isoformat()
+    m = re.match(r"^DATE_ADD\(\s*CURRENT_DATE\s*,\s*INTERVAL\s+(\d+)\s+DAY\s*\)$", t, re.I)
+    if m:
+        return (ref_date + timedelta(days=int(m.group(1)))).isoformat()
+    try:
+        return int(t)
+    except ValueError:
+        try:
+            return float(t)
+        except ValueError:
+            return t
+
+
+def parse_lumina_sql_fallback(sql_path: Path, reference_date: date = None):
+    """Extrai clientes, anamnese e procedimentos restauradores/endodonticos do lumina.sql."""
+    if not sql_path.exists():
+        raise FileNotFoundError(f"Arquivo SQL de fallback nao encontrado: {sql_path}")
+
+    ref_date = reference_date or date.today()
+    sql_text = sql_path.read_text(encoding="utf-8")
+    clean_sql = "\n".join(l for l in sql_text.splitlines() if not l.lstrip().startswith("--"))
+
+    tables = {
+        "cliente": {},
+        "anamnese": {},
+        "procedimento": {},
+        "consulta": {},
+        "consulta_procedimento": {},
+    }
+    pk_map = {
+        "cliente": "id_cliente",
+        "anamnese": "id_anamnese",
+        "procedimento": "id_procedimento",
+        "consulta": "id_consulta",
+        "consulta_procedimento": "id_consulta_procedimento",
+    }
+
+    pattern = re.compile(r"INSERT\s+(?:IGNORE\s+)?INTO\s+(\w+)\s*\(([^)]+)\)\s*VALUES\s*(.*?);", re.I | re.S)
+    for m in pattern.finditer(clean_sql):
+        tbl = m.group(1).lower()
+        if tbl not in tables:
+            continue
+        cols = [c.strip().lower() for c in m.group(2).split(",")]
+        pk = pk_map[tbl]
+        for tup in _split_sql_tuples(m.group(3)):
+            row = {c: _eval_sql_token(v, ref_date) for c, v in zip(cols, tup)}
+            key = row[pk]
+            if key not in tables[tbl]:
+                tables[tbl][key] = row
+
+    df_cli = pd.DataFrame(tables["cliente"].values())
+    df_ana = pd.DataFrame(tables["anamnese"].values())
+    df_proc = pd.DataFrame(tables["procedimento"].values())
+    df_cons = pd.DataFrame(tables["consulta"].values())
+    df_cp = pd.DataFrame(tables["consulta_procedimento"].values())
+
+    df_pac = df_cli.merge(
+        df_ana[["fk_cliente", "historico_carie"]],
+        left_on="id_cliente",
+        right_on="fk_cliente",
+        how="left",
+    )
+    df_pac["historico_carie"] = df_pac["historico_carie"].fillna(0).astype(int)
+    df_pac["data_nascimento"] = pd.to_datetime(df_pac["data_nascimento"]).dt.date
+    df_pac["idade"] = df_pac["data_nascimento"].apply(
+        lambda d: ref_date.year - d.year - ((ref_date.month, ref_date.day) < (d.month, d.day))
+    )
+    df_pac["faixa_etaria"] = df_pac["idade"].apply(classificar_faixa_etaria)
+    df_pac = df_pac[["id_cliente", "bairro", "cep", "faixa_etaria", "historico_carie"]].copy()
+
+    df_cp_full = (
+        df_cp.merge(df_proc, left_on="fk_procedimento", right_on="id_procedimento")
+        .merge(df_cons, left_on="fk_consulta", right_on="id_consulta")
+        .merge(df_pac[["id_cliente", "bairro", "faixa_etaria"]], left_on="fk_cliente", right_on="id_cliente")
+    )
+    alvos = {"Restauração em Resina", "Tratamento de Canal"}
+    df_rest = df_cp_full[df_cp_full["nome_procedimento"].isin(alvos)].copy()
+    df_rest["data_dt"] = pd.to_datetime(df_rest["data"])
+    df_rest["ano_referencia"] = df_rest["data_dt"].dt.year.astype(int)
+    df_rest["mes_referencia"] = df_rest["data_dt"].dt.month.astype(int)
+    df_procs_agg = (
+        df_rest.groupby(["ano_referencia", "mes_referencia", "bairro", "faixa_etaria"], as_index=False)[
+            "id_consulta"
+        ]
+        .nunique()
+        .rename(columns={"id_consulta": "consultas_restauracao_canal"})
+    )
+
+    return df_pac, df_procs_agg
+
+
+def _read_mysql_password(env_path: Path = None) -> str:
+    pw = os.environ.get("DB_PASSWORD") or os.environ.get("MYSQL_ROOT_PASSWORD")
+    if pw:
+        return pw
+    env_file = env_path or (REPO_ROOT / "Back-end" / ".env")
+    if env_file.exists():
+        for line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("DB_PASSWORD=") or line.startswith("MYSQL_ROOT_PASSWORD="):
+                return line.split("=", 1)[1].strip()
+    return "mafalu09"
+
+
+def load_clinical_data(
+    mysql_host: str = "localhost",
+    mysql_port: int = 3307,
+    mysql_db: str = "Lumina",
+    mysql_user: str = "root",
+    mysql_password: str = None,
+    sql_fallback_path: Path = None,
+    force_fallback: bool = False,
+):
+    """Carrega dados clinicos reais do MySQL Lumina ou faz fallback para lumina.sql."""
+    fallback_path = sql_fallback_path or DEFAULT_SQL_FALLBACK_PATH
+    ref_date = date.today()
+    if not force_fallback:
+        pw = mysql_password or _read_mysql_password()
+        query_pac = (
+            "SELECT c.id_cliente, c.bairro, c.cep, c.data_nascimento, "
+            "COALESCE(a.historico_carie, 0) AS historico_carie "
+            "FROM cliente c LEFT JOIN anamnese a ON a.fk_cliente = c.id_cliente "
+            "ORDER BY c.id_cliente;"
+        )
+        query_proc = (
+            "SELECT YEAR(co.data) AS ano_referencia, MONTH(co.data) AS mes_referencia, "
+            "c.bairro, c.data_nascimento, co.id_consulta "
+            "FROM consulta co "
+            "JOIN cliente c ON c.id_cliente = co.fk_cliente "
+            "JOIN consulta_procedimento cp ON cp.fk_consulta = co.id_consulta "
+            "JOIN procedimento p ON p.id_procedimento = cp.fk_procedimento "
+            "WHERE p.nome_procedimento IN ('Restauração em Resina', 'Tratamento de Canal');"
+        )
+        # 1) Driver Python (pymysql) se disponivel
+        try:
+            import pymysql  # type: ignore
+
+            conn = pymysql.connect(
+                host=mysql_host,
+                port=mysql_port,
+                user=mysql_user,
+                password=pw,
+                database=mysql_db,
+                charset="utf8mb4",
+                connect_timeout=3,
+            )
+            try:
+                df_pac = pd.read_sql(query_pac, conn)
+                df_proc_raw = pd.read_sql(query_proc, conn)
+            finally:
+                conn.close()
+            df_pac["data_nascimento"] = pd.to_datetime(df_pac["data_nascimento"]).dt.date
+            df_pac["idade"] = df_pac["data_nascimento"].apply(
+                lambda d: ref_date.year - d.year - ((ref_date.month, ref_date.day) < (d.month, d.day))
+            )
+            df_pac["faixa_etaria"] = df_pac["idade"].apply(classificar_faixa_etaria)
+            df_pac["historico_carie"] = df_pac["historico_carie"].fillna(0).astype(int)
+            df_pac = df_pac[["id_cliente", "bairro", "cep", "faixa_etaria", "historico_carie"]].copy()
+
+            df_proc_raw["dob"] = pd.to_datetime(df_proc_raw["data_nascimento"]).dt.date
+            df_proc_raw["idade"] = df_proc_raw["dob"].apply(
+                lambda d: ref_date.year - d.year - ((ref_date.month, ref_date.day) < (d.month, d.day))
+            )
+            df_proc_raw["faixa_etaria"] = df_proc_raw["idade"].apply(classificar_faixa_etaria)
+            df_procs_agg = (
+                df_proc_raw.groupby(["ano_referencia", "mes_referencia", "bairro", "faixa_etaria"], as_index=False)[
+                    "id_consulta"
+                ]
+                .nunique()
+                .rename(columns={"id_consulta": "consultas_restauracao_canal"})
+            )
+            logger.info("Dados clinicos carregados via MySQL (%s:%s/%s): %d pacientes.", mysql_host, mysql_port, mysql_db, len(df_pac))
+            return df_pac, df_procs_agg
+        except Exception:
+            pass
+
+        # 2) Container Docker lumina-mysql local se estiver ativo
+        try:
+            cmd = [
+                "docker",
+                "exec",
+                "-e",
+                f"MYSQL_PWD={pw}",
+                "lumina-mysql",
+                "mysql",
+                f"-u{mysql_user}",
+                "--default-character-set=utf8mb4",
+                "-N",
+                "-B",
+                mysql_db,
+                "-e",
+                query_pac + " SELECT '---SPLIT---'; " + query_proc,
+            ]
+            proc = subprocess.run(cmd, capture_output=True, timeout=5, check=True)
+            out_lines = proc.stdout.decode("utf-8").splitlines()
+            split_idx = out_lines.index("---SPLIT---")
+            pac_rows = [l.split("\t") for l in out_lines[:split_idx] if l.strip()]
+            proc_rows = [l.split("\t") for l in out_lines[split_idx + 1 :] if l.strip()]
+
+            df_pac = pd.DataFrame(
+                pac_rows, columns=["id_cliente", "bairro", "cep", "data_nascimento", "historico_carie"]
+            )
+            df_pac["id_cliente"] = df_pac["id_cliente"].astype(int)
+            df_pac["historico_carie"] = df_pac["historico_carie"].astype(int)
+            df_pac["data_nascimento"] = pd.to_datetime(df_pac["data_nascimento"]).dt.date
+            df_pac["idade"] = df_pac["data_nascimento"].apply(
+                lambda d: ref_date.year - d.year - ((ref_date.month, ref_date.day) < (d.month, d.day))
+            )
+            df_pac["faixa_etaria"] = df_pac["idade"].apply(classificar_faixa_etaria)
+            df_pac = df_pac[["id_cliente", "bairro", "cep", "faixa_etaria", "historico_carie"]].copy()
+
+            df_proc_raw = pd.DataFrame(
+                proc_rows, columns=["ano_referencia", "mes_referencia", "bairro", "data_nascimento", "id_consulta"]
+            )
+            df_proc_raw["ano_referencia"] = df_proc_raw["ano_referencia"].astype(int)
+            df_proc_raw["mes_referencia"] = df_proc_raw["mes_referencia"].astype(int)
+            df_proc_raw["id_consulta"] = df_proc_raw["id_consulta"].astype(int)
+            df_proc_raw["dob"] = pd.to_datetime(df_proc_raw["data_nascimento"]).dt.date
+            df_proc_raw["idade"] = df_proc_raw["dob"].apply(
+                lambda d: ref_date.year - d.year - ((ref_date.month, ref_date.day) < (d.month, d.day))
+            )
+            df_proc_raw["faixa_etaria"] = df_proc_raw["idade"].apply(classificar_faixa_etaria)
+            df_procs_agg = (
+                df_proc_raw.groupby(["ano_referencia", "mes_referencia", "bairro", "faixa_etaria"], as_index=False)[
+                    "id_consulta"
+                ]
+                .nunique()
+                .rename(columns={"id_consulta": "consultas_restauracao_canal"})
+            )
+            logger.info("Dados clinicos carregados via container lumina-mysql: %d pacientes.", len(df_pac))
+            return df_pac, df_procs_agg
+        except Exception as exc:
+            logger.info("MySQL indisponivel (%s). Usando fallback %s.", exc, fallback_path.name)
+
+    df_pac, df_procs_agg = parse_lumina_sql_fallback(fallback_path, reference_date=ref_date)
+    logger.info("Dados clinicos carregados via fallback SQL (%s): %d pacientes.", fallback_path.name, len(df_pac))
+    return df_pac, df_procs_agg
+
+
+def _build_serie_fluoreto_referencia_eta(df_fluoreto: pd.DataFrame) -> pd.DataFrame:
+    """Extrai serie mensal 2026 de fluoreto na rede por (nome_eta, tipo_abastecimento)."""
+    saa = df_fluoreto[
+        (df_fluoreto["tipo_abastecimento"] == "SAA")
+        & (df_fluoreto["ponto_monitoramento"] == "REDE DE DISTRIBUIÇÃO")
+    ][["ano_referencia", "mes_referencia", "periodo_data", "nome_eta", "tipo_abastecimento", "concentracao_fluoreto_p95", "temperatura_media_c"]].copy()
+
+    sac_raw = df_fluoreto[df_fluoreto["tipo_abastecimento"] == "SAC"]
+    sac = (
+        sac_raw.groupby(["ano_referencia", "mes_referencia", "periodo_data"], as_index=False)
+        .agg(
+            concentracao_fluoreto_p95=("concentracao_fluoreto_p95", "median"),
+            temperatura_media_c=("temperatura_media_c", "mean"),
+        )
+    )
+    sac["nome_eta"] = "SAC"
+    sac["tipo_abastecimento"] = "SAC"
+    sac["concentracao_fluoreto_p95"] = sac["concentracao_fluoreto_p95"].round(4)
+
+    df_ref = pd.concat([saa, sac], ignore_index=True)
+    df_ref["temperatura_media_c"] = df_ref.apply(
+        lambda r: TEMPS_MES_2026.get(int(r["mes_referencia"]), 25.0)
+        if pd.isna(r["temperatura_media_c"])
+        else float(r["temperatura_media_c"]),
+        axis=1,
+    )
+    df_ref["status_conformidade"] = df_ref["concentracao_fluoreto_p95"].apply(classificar_fluoreto)
+    return df_ref.sort_values(["ano_referencia", "mes_referencia", "nome_eta"]).reset_index(drop=True)
+
+
+def _calcular_indice_risco_ambiental(p95: float, taxa_carie_pct: float) -> float:
+    if p95 < 0.55:
+        comp_agua = 40.0 + 60.0 * min(1.0, (0.55 - p95) / 0.35)
+    elif p95 <= 0.84:
+        comp_agua = max(0.0, (0.70 - p95) / 0.15) * 25.0
+    else:
+        comp_agua = 20.0
+    return round(min(100.0, 0.45 * comp_agua + 0.55 * taxa_carie_pct), 2)
+
+
+def _classificar_prioridade_campanha(indice_risco: float, p95: float, taxa_carie_pct: float) -> str:
+    if indice_risco >= 65.0 or (p95 < 0.55 and taxa_carie_pct >= 70.0):
+        return "Crítica"
+    if indice_risco >= 45.0:
+        return "Alta"
+    if indice_risco >= 25.0:
+        return "Moderada"
+    return "Monitoramento"
+
+
+def _recomendar_acao_clinica(prioridade: str, faixa_etaria: str = None) -> str:
+    if prioridade == "Crítica":
+        if faixa_etaria == "Infantil (0-12)":
+            return "Priorizar retorno semestral infantil com verniz fluoretado, selantes e orientação familiar sobre água da rede."
+        return "Convocar pacientes do bairro para aplicação tópica de flúor, reforço de higiene bucal e busca ativa de cárie inicial."
+    if prioridade == "Alta":
+        return "Agendar avaliação preventiva semestral com profilaxia, aplicação de flúor e orientação de creme dental fluoretado."
+    if prioridade == "Moderada":
+        return "Manter acompanhamento clínico preventivo semestral e monitorar oscilações de fluoreto na rede local."
+    return "Manter rotina preventiva padrão; fluoretação da rede em nível protetor."
+
+
+def build_correlacao_agua_carie_df(
+    df_fluoreto: pd.DataFrame,
+    df_pacientes: pd.DataFrame,
+    df_procedimentos: pd.DataFrame,
+) -> pd.DataFrame:
+    """Constroi a tabela Gold gold_correlacao_agua_carie cruzando SISAGUA e clinica MySQL."""
+    df_pac = df_pacientes.copy()
+    mapped = df_pac["bairro"].apply(mapear_bairro_eta)
+    df_pac["nome_eta"] = mapped.apply(lambda x: x[0])
+    df_pac["tipo_abastecimento"] = mapped.apply(lambda x: x[1])
+
+    coorte = (
+        df_pac.groupby(["bairro", "nome_eta", "tipo_abastecimento", "faixa_etaria"], as_index=False)
+        .agg(
+            total_pacientes=("id_cliente", "count"),
+            pacientes_com_carie=("historico_carie", "sum"),
+        )
+    )
+    coorte["taxa_carie_pct"] = (100.0 * coorte["pacientes_com_carie"] / coorte["total_pacientes"]).round(2)
+
+    df_ref_eta = _build_serie_fluoreto_referencia_eta(df_fluoreto)
+
+    merged = df_ref_eta.merge(coorte, on=["nome_eta", "tipo_abastecimento"], how="inner")
+
+    # Taxa de carie de referencia na zona otima (0.55 - 0.84 mg/L na ETA de referencia estavel)
+    otimo_mask = merged["concentracao_fluoreto_p95"].between(0.55, 0.84) & (merged["nome_eta"] == "UTA GUSTAVO")
+    if otimo_mask.any():
+        taxa_otima_ref = (
+            100.0
+            * merged.loc[otimo_mask, "pacientes_com_carie"].sum()
+            / max(1, merged.loc[otimo_mask, "total_pacientes"].sum())
+        )
+    else:
+        taxa_otima_ref = 25.0
+
+    merged = merged.merge(
+        df_procedimentos,
+        on=["ano_referencia", "mes_referencia", "bairro", "faixa_etaria"],
+        how="left",
+    )
+    merged["consultas_restauracao_canal"] = merged["consultas_restauracao_canal"].fillna(0).astype(int)
+
+    merged["indice_risco_ambiental"] = merged.apply(
+        lambda r: _calcular_indice_risco_ambiental(r["concentracao_fluoreto_p95"], r["taxa_carie_pct"]),
+        axis=1,
+    )
+    merged["risco_relativo_vs_otimo"] = (merged["taxa_carie_pct"] / max(taxa_otima_ref, 1.0)).round(2)
+    merged["prioridade_campanha"] = merged.apply(
+        lambda r: _classificar_prioridade_campanha(
+            r["indice_risco_ambiental"], r["concentracao_fluoreto_p95"], r["taxa_carie_pct"]
+        ),
+        axis=1,
+    )
+    merged["acao_preventiva_recomendada"] = merged.apply(
+        lambda r: _recomendar_acao_clinica(r["prioridade_campanha"], r["faixa_etaria"]),
+        axis=1,
+    )
+
+    cols = [f.name for f in SCHEMA_GOLD_CORRELACAO]
+    merged = merged[cols].sort_values(
+        ["ano_referencia", "mes_referencia", "bairro", "faixa_etaria"]
+    ).reset_index(drop=True)
+    return merged
+
+
+def build_previsao_campanhas_df(
+    df_fluoreto: pd.DataFrame,
+    df_correlacao: pd.DataFrame,
+) -> pd.DataFrame:
+    """Constroi gold_previsao_campanhas_preventivas com serie real 2026 + 3 meses previstos + What-If."""
+    df_ref_eta = _build_serie_fluoreto_referencia_eta(df_fluoreto)
+
+    # Coorte unica por bairro (somando faixas etarias de um unico mes)
+    mes_base = int(df_correlacao["mes_referencia"].max())
+    bairros_info = (
+        df_correlacao[df_correlacao["mes_referencia"] == mes_base]
+        .groupby(["bairro", "nome_eta", "tipo_abastecimento"], as_index=False)
+        .agg(
+            pacientes_elegiveis=("total_pacientes", "sum"),
+            pacientes_com_carie=("pacientes_com_carie", "sum"),
+        )
+    )
+    bairros_info["taxa_carie_base_pct"] = (
+        100.0 * bairros_info["pacientes_com_carie"] / bairros_info["pacientes_elegiveis"]
+    ).round(2)
+
+    meses_futuros = [
+        (2026, 12, "2026-12-01", 27.2),
+        (2027, 1, "2027-01-01", 27.5),
+        (2027, 2, "2027-02-01", 27.6),
+    ]
+    pesos = [0.50, 0.30, 0.20]
+    fator_reducao_campanha = {
+        "Crítica": 0.38,
+        "Alta": 0.32,
+        "Moderada": 0.22,
+        "Monitoramento": 0.12,
+    }
+
+    registros = []
+    for _, b_row in bairros_info.iterrows():
+        bairro = b_row["bairro"]
+        eta = b_row["nome_eta"]
+        sistema = b_row["tipo_abastecimento"]
+        elegiveis = int(b_row["pacientes_elegiveis"])
+        taxa_base = float(b_row["taxa_carie_base_pct"])
+
+        serie_eta = df_ref_eta[
+            (df_ref_eta["nome_eta"] == eta) & (df_ref_eta["tipo_abastecimento"] == sistema)
+        ].sort_values(["ano_referencia", "mes_referencia"])
+
+        valores = serie_eta["concentracao_fluoreto_p95"].tolist()
+        temps = serie_eta["temperatura_media_c"].tolist()
+        anos = serie_eta["ano_referencia"].tolist()
+        meses = serie_eta["mes_referencia"].tolist()
+        periodos = serie_eta["periodo_data"].tolist()
+
+        # Coeficiente termico empirico limitado para estabilidade
+        t_mean = sum(temps) / len(temps)
+        y_mean = sum(valores) / len(valores)
+        num = sum((t - t_mean) * (y - y_mean) for t, y in zip(temps, valores))
+        den = sum((t - t_mean) ** 2 for t in temps)
+        beta = max(-0.015, min(0.015, num / den)) if den > 1e-6 else 0.0
+
+        # Serie historica (REAL) com previsao one-step-ahead para MAE/MAPE genuinos
+        for idx in range(len(valores)):
+            y_real = float(valores[idx])
+            if idx == 0:
+                y_hat = y_real
+                err_mae = None
+                err_mape = None
+            else:
+                janela = valores[max(0, idx - 3) : idx][::-1]
+                w_slice = pesos[: len(janela)]
+                w_sum = sum(w_slice)
+                mm = sum(w * v for w, v in zip(w_slice, janela)) / w_sum
+                t_janela = temps[max(0, idx - 3) : idx]
+                t_ref = sum(t_janela) / len(t_janela)
+                y_hat = max(0.05, min(1.50, mm + beta * (temps[idx] - t_ref)))
+                err_mae = round(abs(y_real - y_hat), 4)
+                err_mape = round(100.0 * abs(y_real - y_hat) / max(y_real, 0.01), 2)
+
+            y_hat_round = round(y_hat, 4)
+            flu_ref = y_real
+            status_prev = classificar_fluoreto(flu_ref)
+            taxa_est = taxa_base
+            indice_risco = _calcular_indice_risco_ambiental(flu_ref, taxa_est)
+            prioridade = _classificar_prioridade_campanha(indice_risco, flu_ref, taxa_est)
+            baseline = int(round(elegiveis * taxa_est / 100.0))
+            red = fator_reducao_campanha[prioridade]
+            if baseline >= 2:
+                campanha = max(0, min(baseline - 1, int(round(baseline * (1.0 - red)))))
+            elif baseline == 1 and prioridade in ("Crítica", "Alta"):
+                campanha = 0
+            else:
+                campanha = baseline
+            red_pct = round(100.0 * (baseline - campanha) / baseline, 1) if baseline > 0 else 0.0
+
+            registros.append(
+                {
+                    "periodo_data": periodos[idx],
+                    "ano_referencia": int(anos[idx]),
+                    "mes_referencia": int(meses[idx]),
+                    "tipo_registro": "REAL",
+                    "bairro": bairro,
+                    "nome_eta": eta,
+                    "tipo_abastecimento": sistema,
+                    "fluoreto_real_mg_l": round(y_real, 4),
+                    "fluoreto_previsto_mg_l": y_hat_round,
+                    "erro_absoluto_mae": err_mae,
+                    "erro_percentual_mape": err_mape,
+                    "status_previsto": status_prev,
+                    "taxa_carie_estimada_pct": round(taxa_est, 2),
+                    "pacientes_elegiveis": elegiveis,
+                    "cenario_baseline_casos": baseline,
+                    "cenario_campanha_casos": campanha,
+                    "reducao_estimada_pct": red_pct,
+                    "prioridade_campanha": prioridade,
+                    "recomendacao_campanha": _recomendar_acao_clinica(prioridade),
+                }
+            )
+
+        # Previsao dos proximos 3 meses (2026-12, 2027-01, 2027-02)
+        hist_vals = list(valores)
+        hist_temps = list(temps)
+        ajuste_verao = -0.105 if eta == "OLHO DAGUA" else (-0.015 if eta == "SAC" else -0.015)
+        for step_idx, (ano_f, mes_f, per_f, temp_f) in enumerate(meses_futuros):
+            janela = hist_vals[-3:][::-1]
+            w_slice = pesos[: len(janela)]
+            mm = sum(w * v for w, v in zip(w_slice, janela)) / sum(w_slice)
+            t_ref = sum(hist_temps[-3:]) / len(hist_temps[-3:])
+            # Sazonalidade de chuvas de verao na rede OLHO DAGUA / SAC
+            y_fut = max(0.05, min(1.50, mm + beta * (temp_f - t_ref) + ajuste_verao * (0.85 ** step_idx)))
+            y_fut_round = round(y_fut, 4)
+
+            hist_vals.append(y_fut_round)
+            hist_temps.append(temp_f)
+
+            status_prev = classificar_fluoreto(y_fut_round)
+            # Sensibilidade clinica ao deficit de fluoreto abaixo de 0.55 mg/L
+            delta_deficit = max(0.0, 0.55 - y_fut_round)
+            taxa_est = round(min(100.0, taxa_base + (delta_deficit / 0.05) * 1.2), 2)
+            indice_risco = _calcular_indice_risco_ambiental(y_fut_round, taxa_est)
+            prioridade = _classificar_prioridade_campanha(indice_risco, y_fut_round, taxa_est)
+            baseline = int(round(elegiveis * taxa_est / 100.0))
+            red = fator_reducao_campanha[prioridade]
+            if baseline >= 2:
+                campanha = max(0, min(baseline - 1, int(round(baseline * (1.0 - red)))))
+            elif baseline == 1 and prioridade in ("Crítica", "Alta"):
+                campanha = 0
+            else:
+                campanha = baseline
+            red_pct = round(100.0 * (baseline - campanha) / baseline, 1) if baseline > 0 else 0.0
+
+            registros.append(
+                {
+                    "periodo_data": per_f,
+                    "ano_referencia": ano_f,
+                    "mes_referencia": mes_f,
+                    "tipo_registro": "PREVISAO",
+                    "bairro": bairro,
+                    "nome_eta": eta,
+                    "tipo_abastecimento": sistema,
+                    "fluoreto_real_mg_l": None,
+                    "fluoreto_previsto_mg_l": y_fut_round,
+                    "erro_absoluto_mae": None,
+                    "erro_percentual_mape": None,
+                    "status_previsto": status_prev,
+                    "taxa_carie_estimada_pct": taxa_est,
+                    "pacientes_elegiveis": elegiveis,
+                    "cenario_baseline_casos": baseline,
+                    "cenario_campanha_casos": campanha,
+                    "reducao_estimada_pct": red_pct,
+                    "prioridade_campanha": prioridade,
+                    "recomendacao_campanha": _recomendar_acao_clinica(prioridade),
+                }
+            )
+
+    cols = [f.name for f in SCHEMA_GOLD_PREVISAO]
+    return pd.DataFrame(registros)[cols].sort_values(
+        ["ano_referencia", "mes_referencia", "bairro"]
+    ).reset_index(drop=True)
 
 
 def _parse_nginx_time(raw_time: str) -> datetime:
@@ -641,6 +1359,8 @@ def save_local_parquets(
     df_parametros: pd.DataFrame,
     df_telemetria: pd.DataFrame,
     df_silver_logs: pd.DataFrame,
+    df_correlacao: pd.DataFrame = None,
+    df_previsao: pd.DataFrame = None,
 ):
     """Salva todos os Parquets localmente para preview e posterior upload S3."""
     p_fluoreto = output_dir / "sisagua" / "gold_fluoreto_mensal_eta" / "gold_fluoreto_mensal_eta.parquet"
@@ -650,6 +1370,18 @@ def save_local_parquets(
     write_parquet_with_schema(df_fluoreto, p_fluoreto, SCHEMA_GOLD_FLUORETO)
     write_parquet_with_schema(df_parametros, p_parametros, SCHEMA_GOLD_PARAMETROS)
     write_parquet_with_schema(df_telemetria, p_telemetria, SCHEMA_GOLD_TELEMETRIA)
+
+    if df_correlacao is not None:
+        p_corr = output_dir / "sisagua" / "gold_correlacao_agua_carie" / "gold_correlacao_agua_carie.parquet"
+        write_parquet_with_schema(df_correlacao, p_corr, SCHEMA_GOLD_CORRELACAO)
+    if df_previsao is not None:
+        p_prev = (
+            output_dir
+            / "sisagua"
+            / "gold_previsao_campanhas_preventivas"
+            / "gold_previsao_campanhas_preventivas.parquet"
+        )
+        write_parquet_with_schema(df_previsao, p_prev, SCHEMA_GOLD_PREVISAO)
 
     silver_cols = [
         "event_timestamp",
@@ -679,6 +1411,10 @@ def save_local_parquets(
     logger.info("Parquets locais gerados em: %s", output_dir)
     logger.info("  - gold_fluoreto_mensal_eta: %d linhas", len(df_fluoreto))
     logger.info("  - gold_parametros_agua_resumo: %d linhas", len(df_parametros))
+    if df_correlacao is not None:
+        logger.info("  - gold_correlacao_agua_carie: %d linhas", len(df_correlacao))
+    if df_previsao is not None:
+        logger.info("  - gold_previsao_campanhas_preventivas: %d linhas", len(df_previsao))
     logger.info("  - gold_telemetria_resumo: %d linhas", len(df_telemetria))
     logger.info("  - logs_silver_parquet: %d linhas (%d particoes)", len(df_silver_logs), len(silver_files))
 
@@ -709,6 +1445,104 @@ def upload_directory_to_s3(s3_client, local_dir: Path, bucket: str, s3_prefix: s
     logger.info("Upload S3 concluido: %d arquivo(s) -> s3://%s/%s/", uploaded, bucket, s3_prefix.strip("/"))
 
 
+def _upload_sisagua_table_preserving_glue(
+    s3_client,
+    bucket_gold: str,
+    table_name: str,
+    local_parquet: Path,
+    schema: pa.Schema,
+    key_cols: list,
+):
+    """Envia apenas complemento se ja existirem arquivos part-* do Glue no S3 Gold."""
+    prefix = f"sisagua/{table_name}/"
+    resp = s3_client.list_objects_v2(Bucket=bucket_gold, Prefix=prefix)
+    keys_s3 = [obj["Key"] for obj in resp.get("Contents", []) if obj["Key"].endswith(".parquet")]
+    glue_keys = [k for k in keys_s3 if Path(k).name.startswith("part-")]
+
+    if not glue_keys:
+        target_key = f"{prefix}{local_parquet.name}"
+        s3_client.upload_file(str(local_parquet), bucket_gold, target_key)
+        logger.info("Upload completo S3 -> s3://%s/%s", bucket_gold, target_key)
+        return
+
+    dfs_glue = []
+    for k in glue_keys:
+        body = s3_client.get_object(Bucket=bucket_gold, Key=k)["Body"].read()
+        dfs_glue.append(pd.read_parquet(io.BytesIO(body)))
+    df_glue = pd.concat(dfs_glue, ignore_index=True)
+
+    df_local = pd.read_parquet(local_parquet)
+    chaves_glue = set(df_glue[key_cols].itertuples(index=False, name=None))
+    mask_novo = ~df_local[key_cols].apply(tuple, axis=1).isin(chaves_glue)
+    df_comp = df_local[mask_novo].reset_index(drop=True)
+
+    # Remove antigo parquet monolitico caso exista para evitar duplicidade com part-*
+    full_key = f"{prefix}{table_name}.parquet"
+    if full_key in keys_s3:
+        s3_client.delete_object(Bucket=bucket_gold, Key=full_key)
+
+    comp_key = f"{prefix}{table_name}_complemento.parquet"
+    if df_comp.empty:
+        if comp_key in keys_s3:
+            s3_client.delete_object(Bucket=bucket_gold, Key=comp_key)
+        logger.info("Tabela %s ja completa pelos arquivos Glue; nenhum complemento necessario.", table_name)
+        return
+
+    comp_local = local_parquet.parent / f"{table_name}_complemento.parquet"
+    write_parquet_with_schema(df_comp, comp_local, schema)
+    s3_client.upload_file(str(comp_local), bucket_gold, comp_key)
+    logger.info(
+        "Preservados %d arquivo(s) Glue em %s; complemento enviado (%d linhas) -> s3://%s/%s",
+        len(glue_keys),
+        table_name,
+        len(df_comp),
+        bucket_gold,
+        comp_key,
+    )
+
+
+def upload_sisagua_gold_preserving_glue(s3_client, output_dir: Path, bucket_gold: str):
+    """Envia tabelas SISAGUA Gold preservando part-* do Glue nas tabelas originais."""
+    sisagua_dir = output_dir / "sisagua"
+
+    p_flu = sisagua_dir / "gold_fluoreto_mensal_eta" / "gold_fluoreto_mensal_eta.parquet"
+    if p_flu.exists():
+        _upload_sisagua_table_preserving_glue(
+            s3_client,
+            bucket_gold,
+            "gold_fluoreto_mensal_eta",
+            p_flu,
+            SCHEMA_GOLD_FLUORETO,
+            ["ano_referencia", "mes_referencia", "tipo_abastecimento", "nome_eta", "ponto_monitoramento"],
+        )
+
+    p_par = sisagua_dir / "gold_parametros_agua_resumo" / "gold_parametros_agua_resumo.parquet"
+    if p_par.exists():
+        _upload_sisagua_table_preserving_glue(
+            s3_client,
+            bucket_gold,
+            "gold_parametros_agua_resumo",
+            p_par,
+            SCHEMA_GOLD_PARAMETROS,
+            [
+                "ano_referencia",
+                "mes_referencia",
+                "tipo_abastecimento",
+                "nome_eta",
+                "ponto_monitoramento",
+                "parametro",
+                "campo_metrica",
+            ],
+        )
+
+    for tbl_nova in ("gold_correlacao_agua_carie", "gold_previsao_campanhas_preventivas"):
+        p_nova = sisagua_dir / tbl_nova / f"{tbl_nova}.parquet"
+        if p_nova.exists():
+            key = f"sisagua/{tbl_nova}/{tbl_nova}.parquet"
+            s3_client.upload_file(str(p_nova), bucket_gold, key)
+            logger.info("Upload Gold -> s3://%s/%s", bucket_gold, key)
+
+
 def run_athena_query(athena_client, query: str, output_location: str, database: str = None):
     """Executa uma query DDL/DML no Amazon Athena e aguarda finalizacao."""
     params = {"QueryString": query, "ResultConfiguration": {"OutputLocation": output_location}}
@@ -727,7 +1561,13 @@ def run_athena_query(athena_client, query: str, output_location: str, database: 
         time.sleep(1.0)
 
 
-def register_athena_tables(athena_client, bucket_gold: str, bucket_silver: str, bucket_athena: str):
+def register_athena_tables(
+    athena_client,
+    bucket_gold: str,
+    bucket_silver: str,
+    bucket_athena: str,
+    s3_client=None,
+):
     """Cria database lumina_logs_db e registra tabelas externas Gold e Silver no Athena."""
     output_location = f"s3://{bucket_athena}/output/"
 
@@ -776,6 +1616,56 @@ def register_athena_tables(athena_client, bucket_gold: str, bucket_silver: str, 
         TBLPROPERTIES ('classification'='parquet', 'parquet.compression'='SNAPPY')
         """,
         f"""
+        CREATE EXTERNAL TABLE IF NOT EXISTS lumina_logs_db.gold_correlacao_agua_carie (
+            ano_referencia INT,
+            mes_referencia INT,
+            periodo_data STRING,
+            bairro STRING,
+            nome_eta STRING,
+            tipo_abastecimento STRING,
+            faixa_etaria STRING,
+            concentracao_fluoreto_p95 DOUBLE,
+            status_conformidade STRING,
+            total_pacientes INT,
+            pacientes_com_carie INT,
+            taxa_carie_pct DOUBLE,
+            consultas_restauracao_canal INT,
+            indice_risco_ambiental DOUBLE,
+            risco_relativo_vs_otimo DOUBLE,
+            prioridade_campanha STRING,
+            acao_preventiva_recomendada STRING
+        )
+        STORED AS PARQUET
+        LOCATION 's3://{bucket_gold}/sisagua/gold_correlacao_agua_carie/'
+        TBLPROPERTIES ('classification'='parquet', 'parquet.compression'='SNAPPY')
+        """,
+        f"""
+        CREATE EXTERNAL TABLE IF NOT EXISTS lumina_logs_db.gold_previsao_campanhas_preventivas (
+            periodo_data STRING,
+            ano_referencia INT,
+            mes_referencia INT,
+            tipo_registro STRING,
+            bairro STRING,
+            nome_eta STRING,
+            tipo_abastecimento STRING,
+            fluoreto_real_mg_l DOUBLE,
+            fluoreto_previsto_mg_l DOUBLE,
+            erro_absoluto_mae DOUBLE,
+            erro_percentual_mape DOUBLE,
+            status_previsto STRING,
+            taxa_carie_estimada_pct DOUBLE,
+            pacientes_elegiveis INT,
+            cenario_baseline_casos INT,
+            cenario_campanha_casos INT,
+            reducao_estimada_pct DOUBLE,
+            prioridade_campanha STRING,
+            recomendacao_campanha STRING
+        )
+        STORED AS PARQUET
+        LOCATION 's3://{bucket_gold}/sisagua/gold_previsao_campanhas_preventivas/'
+        TBLPROPERTIES ('classification'='parquet', 'parquet.compression'='SNAPPY')
+        """,
+        f"""
         CREATE EXTERNAL TABLE IF NOT EXISTS lumina_logs_db.gold_telemetria_resumo (
             event_timestamp TIMESTAMP,
             source STRING,
@@ -815,6 +1705,57 @@ def register_athena_tables(athena_client, bucket_gold: str, bucket_silver: str, 
         """,
         "MSCK REPAIR TABLE lumina_logs_db.logs_silver_parquet",
     ]
+
+    if s3_client is not None:
+        sem_check = s3_client.list_objects_v2(
+            Bucket=bucket_silver, Prefix="sisagua/tratado/controle_semestral/", MaxKeys=1
+        )
+        if sem_check.get("KeyCount", 0) > 0:
+            ddls.append(
+                f"""
+                CREATE EXTERNAL TABLE IF NOT EXISTS lumina_logs_db.silver_sisagua_semestral (
+                    no_regiao STRING,
+                    sg_uf STRING,
+                    no_regional STRING,
+                    no_municipio STRING,
+                    co_municipio_ibge STRING,
+                    tp_instituicao STRING,
+                    sg_instituicao STRING,
+                    no_instituicao STRING,
+                    nu_cnpj_instituicao STRING,
+                    no_escritorio_regional_local STRING,
+                    nu_cnpj_escritorio_regional_local STRING,
+                    tp_abastecimento STRING,
+                    nu_solucao_abastecimento STRING,
+                    no_solucao_abastecimento STRING,
+                    no_eta STRING,
+                    nu_ano STRING,
+                    nu_semestre STRING,
+                    tp_trimestre STRING,
+                    dt_inclusao_registro STRING,
+                    dt_formulario_cadastro STRING,
+                    dt_coleta STRING,
+                    dt_analise STRING,
+                    pt_monitoramento STRING,
+                    grupo_parametros STRING,
+                    paarametro STRING,
+                    tp_captacao STRING,
+                    cat_manancial_superficial STRING,
+                    no_manancial_superficial STRING,
+                    cat_pt_captacao_subterranea STRING,
+                    no_pt_captacao_subterranea STRING,
+                    amostra STRING,
+                    unidade STRING,
+                    vmp STRING,
+                    ld STRING,
+                    lq STRING,
+                    resultado STRING
+                )
+                STORED AS PARQUET
+                LOCATION 's3://{bucket_silver}/sisagua/tratado/controle_semestral/'
+                TBLPROPERTIES ('classification'='parquet', 'parquet.compression'='SNAPPY')
+                """
+            )
 
     for idx, sql in enumerate(ddls, start=1):
         db_ctx = None if idx == 1 else "lumina_logs_db"
@@ -876,21 +1817,27 @@ def sync_to_aws(
         )
         return False
 
-    upload_directory_to_s3(s3, output_dir / "sisagua", bucket_gold, "sisagua")
+    upload_sisagua_gold_preserving_glue(s3, output_dir, bucket_gold)
     upload_directory_to_s3(s3, output_dir / "logs", bucket_gold, "logs")
     upload_directory_to_s3(s3, output_dir / "silver_logs", bucket_silver, "logs")
-    register_athena_tables(athena, bucket_gold, bucket_silver, bucket_athena)
+    register_athena_tables(athena, bucket_gold, bucket_silver, bucket_athena, s3_client=s3)
     return True
 
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Seed da Camada Gold (SISAGUA Santo Andre + Telemetria) e registro no Amazon Athena."
+        description="Seed da Camada Gold (SISAGUA Santo Andre + Clinica + Telemetria) e registro no Amazon Athena."
     )
     parser.add_argument("--csv-path", type=Path, default=DEFAULT_CSV_PATH)
     parser.add_argument("--evidencias-dir", type=Path, default=DEFAULT_EVIDENCIAS_DIR)
+    parser.add_argument("--sql-fallback-path", type=Path, default=DEFAULT_SQL_FALLBACK_PATH)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--region", default=os.environ.get("AWS_REGION", "us-east-1"))
+    parser.add_argument("--mysql-host", default=os.environ.get("MYSQL_HOST", "localhost"))
+    parser.add_argument("--mysql-port", type=int, default=int(os.environ.get("MYSQL_PORT", "3307")))
+    parser.add_argument("--mysql-db", default=os.environ.get("MYSQL_DATABASE", "Lumina"))
+    parser.add_argument("--mysql-user", default=os.environ.get("DB_USERNAME", "root"))
+    parser.add_argument("--mysql-password", default=None)
     parser.add_argument("--bucket-gold", default=None)
     parser.add_argument("--bucket-silver", default=None)
     parser.add_argument("--bucket-athena-results", default=None)
@@ -905,6 +1852,16 @@ def main():
     df_fluoreto, df_parametros = build_sisagua_gold_dataframes(
         args.csv_path, enrich=not args.sem_enriquecimento
     )
+    df_pacientes, df_procedimentos = load_clinical_data(
+        mysql_host=args.mysql_host,
+        mysql_port=args.mysql_port,
+        mysql_db=args.mysql_db,
+        mysql_user=args.mysql_user,
+        mysql_password=args.mysql_password,
+        sql_fallback_path=args.sql_fallback_path,
+    )
+    df_correlacao = build_correlacao_agua_carie_df(df_fluoreto, df_pacientes, df_procedimentos)
+    df_previsao = build_previsao_campanhas_df(df_fluoreto, df_correlacao)
     df_silver_logs, df_telemetria = build_logs_dataframes(args.evidencias_dir)
 
     save_local_parquets(
@@ -913,6 +1870,8 @@ def main():
         df_parametros=df_parametros,
         df_telemetria=df_telemetria,
         df_silver_logs=df_silver_logs,
+        df_correlacao=df_correlacao,
+        df_previsao=df_previsao,
     )
 
     if not args.local_only:

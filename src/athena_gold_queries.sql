@@ -108,6 +108,114 @@ TBLPROPERTIES (
 
 MSCK REPAIR TABLE lumina_logs_db.logs_silver_parquet;
 
+-- ------------------------------------------------------------------------------
+-- 6. Tabela Gold 4: Correlacao Agua x Carie por Bairro, ETA e Faixa Etaria
+-- ------------------------------------------------------------------------------
+CREATE EXTERNAL TABLE IF NOT EXISTS lumina_logs_db.gold_correlacao_agua_carie (
+    ano_referencia INT COMMENT 'Ano civil de referencia (2026)',
+    mes_referencia INT COMMENT 'Mes de referencia (1 a 11)',
+    periodo_data STRING COMMENT 'Data normalizada YYYY-MM-01',
+    bairro STRING COMMENT 'Bairro de residencia do paciente em Santo Andre',
+    nome_eta STRING COMMENT 'ETA/UTA ou SAC responsavel pelo abastecimento',
+    tipo_abastecimento STRING COMMENT 'SAA (Rede Publica) ou SAC (Solucao Alternativa)',
+    faixa_etaria STRING COMMENT 'Infantil (0-12), Adolescente (13-17), Adulto (18-59), Idoso (60+)',
+    concentracao_fluoreto_p95 DOUBLE COMMENT 'Percentil 95 de Fluoreto na rede/ponto (mg/L)',
+    status_conformidade STRING COMMENT 'Classificacao Portaria GM/MS 888 / CECOL',
+    total_pacientes INT COMMENT 'Pacientes monitorados na coorte bairro x faixa etaria',
+    pacientes_com_carie INT COMMENT 'Pacientes com historico de carie na anamnese',
+    taxa_carie_pct DOUBLE COMMENT 'Taxa percentual de historico de carie (%)',
+    consultas_restauracao_canal INT COMMENT 'Consultas de Restauracao em Resina ou Tratamento de Canal no mes',
+    indice_risco_ambiental DOUBLE COMMENT 'Score 0-100 combinando deficit de fluoreto (<0,55 mg/L) e taxa de carie',
+    risco_relativo_vs_otimo DOUBLE COMMENT 'Razao da taxa de carie frente a faixa otima (0,55-0,84 mg/L)',
+    prioridade_campanha STRING COMMENT 'Critica, Alta, Moderada ou Monitoramento',
+    acao_preventiva_recomendada STRING COMMENT 'Orientacao pratica para equipe clinica'
+)
+STORED AS PARQUET
+LOCATION 's3://<BUCKET_GOLD>/sisagua/gold_correlacao_agua_carie/'
+TBLPROPERTIES (
+    'classification' = 'parquet',
+    'parquet.compression' = 'SNAPPY'
+);
+
+-- ------------------------------------------------------------------------------
+-- 7. Tabela Gold 5: Previsao de Fluoreto e Campanhas Preventivas (What-If)
+-- ------------------------------------------------------------------------------
+CREATE EXTERNAL TABLE IF NOT EXISTS lumina_logs_db.gold_previsao_campanhas_preventivas (
+    periodo_data STRING COMMENT 'Data normalizada YYYY-MM-01',
+    ano_referencia INT COMMENT 'Ano de referencia (2026 ou 2027)',
+    mes_referencia INT COMMENT 'Mes de referencia (1 a 12)',
+    tipo_registro STRING COMMENT 'REAL (historico 2026) ou PREVISAO (2026-12 a 2027-02)',
+    bairro STRING COMMENT 'Bairro em Santo Andre',
+    nome_eta STRING COMMENT 'ETA/UTA ou SAC',
+    tipo_abastecimento STRING COMMENT 'SAA ou SAC',
+    fluoreto_real_mg_l DOUBLE COMMENT 'Concentracao real de fluoreto (NULL em PREVISAO)',
+    fluoreto_previsto_mg_l DOUBLE COMMENT 'Concentracao prevista pelo modelo (mg/L)',
+    erro_absoluto_mae DOUBLE COMMENT 'Erro absoluto |real - previsto| nos meses reais',
+    erro_percentual_mape DOUBLE COMMENT 'Erro percentual absoluto nos meses reais (%)',
+    status_previsto STRING COMMENT 'Classificacao sanitaria prevista',
+    taxa_carie_estimada_pct DOUBLE COMMENT 'Taxa de carie estimada (%)',
+    pacientes_elegiveis INT COMMENT 'Pacientes elegiveis no bairro',
+    cenario_baseline_casos INT COMMENT 'Casos esperados sem campanha preventiva',
+    cenario_campanha_casos INT COMMENT 'Casos esperados com campanha preventiva direcionada',
+    reducao_estimada_pct DOUBLE COMMENT 'Reducao percentual estimada no cenario What-If',
+    prioridade_campanha STRING COMMENT 'Critica, Alta, Moderada ou Monitoramento',
+    recomendacao_campanha STRING COMMENT 'Acao preventiva recomendada para o periodo'
+)
+STORED AS PARQUET
+LOCATION 's3://<BUCKET_GOLD>/sisagua/gold_previsao_campanhas_preventivas/'
+TBLPROPERTIES (
+    'classification' = 'parquet',
+    'parquet.compression' = 'SNAPPY'
+);
+
+-- ------------------------------------------------------------------------------
+-- 8. Tabela Silver SISAGUA Semestral (Auditoria de Dados Censurados MENOR_LD/LQ)
+-- ------------------------------------------------------------------------------
+CREATE EXTERNAL TABLE IF NOT EXISTS lumina_logs_db.silver_sisagua_semestral (
+    no_regiao STRING,
+    sg_uf STRING,
+    no_regional STRING,
+    no_municipio STRING,
+    co_municipio_ibge STRING,
+    tp_instituicao STRING,
+    sg_instituicao STRING,
+    no_instituicao STRING,
+    nu_cnpj_instituicao STRING,
+    no_escritorio_regional_local STRING,
+    nu_cnpj_escritorio_regional_local STRING,
+    tp_abastecimento STRING,
+    nu_solucao_abastecimento STRING,
+    no_solucao_abastecimento STRING,
+    no_eta STRING,
+    nu_ano STRING,
+    nu_semestre STRING,
+    tp_trimestre STRING,
+    dt_inclusao_registro STRING,
+    dt_formulario_cadastro STRING,
+    dt_coleta STRING,
+    dt_analise STRING,
+    pt_monitoramento STRING,
+    grupo_parametros STRING,
+    paarametro STRING,
+    tp_captacao STRING,
+    cat_manancial_superficial STRING,
+    no_manancial_superficial STRING,
+    cat_pt_captacao_subterranea STRING,
+    no_pt_captacao_subterranea STRING,
+    amostra STRING,
+    unidade STRING,
+    vmp STRING,
+    ld STRING,
+    lq STRING,
+    resultado STRING
+)
+STORED AS PARQUET
+LOCATION 's3://<BUCKET_SILVER>/sisagua/tratado/controle_semestral/'
+TBLPROPERTIES (
+    'classification' = 'parquet',
+    'parquet.compression' = 'SNAPPY'
+);
+
 
 -- ==============================================================================
 -- QUERIES DO PAINEL DO CLIENTE (Qualidade da Agua e Fluoretacao - Santo Andre)
@@ -242,3 +350,72 @@ WHERE source = 'backend'
   AND level IN ('ERROR', 'WARN')
 ORDER BY event_timestamp DESC
 LIMIT 50;
+
+
+-- ==============================================================================
+-- QUERIES ANALITICAS / PREDITIVAS / PRESCRITIVAS (Agua x Carie & What-If)
+-- ==============================================================================
+
+-- P1. Correlacao Ambiental por ETA (Taxa de Carie vs Fluoreto Medio na Rede)
+WITH coorte AS (
+    SELECT
+        bairro,
+        nome_eta,
+        faixa_etaria,
+        MAX(total_pacientes) AS total_pacientes,
+        MAX(pacientes_com_carie) AS pacientes_com_carie,
+        AVG(concentracao_fluoreto_p95) AS fluoreto_medio
+    FROM lumina_logs_db.gold_correlacao_agua_carie
+    GROUP BY bairro, nome_eta, faixa_etaria
+)
+SELECT
+    nome_eta,
+    SUM(total_pacientes) AS total_pacientes,
+    SUM(pacientes_com_carie) AS pacientes_com_carie,
+    ROUND(100.0 * SUM(pacientes_com_carie) / NULLIF(SUM(total_pacientes), 0), 1) AS taxa_carie_pct,
+    ROUND(AVG(fluoreto_medio), 3) AS fluoreto_medio_mg_l
+FROM coorte
+GROUP BY nome_eta
+ORDER BY taxa_carie_pct DESC;
+
+-- P2. Serie Temporal Real + Previsao (Proximos 3 Meses)
+SELECT
+    CAST(date_parse(periodo_data, '%Y-%m-%d') AS TIMESTAMP) AS time,
+    nome_eta || ' (' || tipo_registro || ')' AS serie,
+    ROUND(AVG(COALESCE(fluoreto_real_mg_l, fluoreto_previsto_mg_l)), 3) AS fluoreto_mg_l
+FROM lumina_logs_db.gold_previsao_campanhas_preventivas
+GROUP BY 1, 2
+ORDER BY 1 ASC, 2 ASC;
+
+-- P3. Avaliacao Preditiva (MAE e MAPE por Bairro / ETA)
+SELECT
+    bairro,
+    nome_eta,
+    tipo_abastecimento,
+    ROUND(AVG(erro_absoluto_mae), 4) AS mae_mg_l,
+    ROUND(AVG(erro_percentual_mape), 2) AS mape_pct
+FROM lumina_logs_db.gold_previsao_campanhas_preventivas
+WHERE tipo_registro = 'REAL'
+  AND erro_absoluto_mae IS NOT NULL
+GROUP BY bairro, nome_eta, tipo_abastecimento
+ORDER BY mae_mg_l DESC;
+
+-- P4. Simulacao Prescritiva What-If (Proximos 3 Meses: Sem Campanha vs Com Campanha)
+SELECT
+    nome_eta,
+    prioridade_campanha,
+    SUM(cenario_baseline_casos) AS casos_sem_campanha,
+    SUM(cenario_campanha_casos) AS casos_com_campanha,
+    SUM(cenario_baseline_casos - cenario_campanha_casos) AS casos_evitados_estimados
+FROM lumina_logs_db.gold_previsao_campanhas_preventivas
+WHERE tipo_registro = 'PREVISAO'
+GROUP BY nome_eta, prioridade_campanha
+ORDER BY casos_evitados_estimados DESC;
+
+-- P5. Qualidade da Base Silver (Taxa de Dados Censurados MENOR_LD / MENOR_LQ)
+SELECT
+    COUNT(*) AS total_laudos_semestrais,
+    COUNT_IF(UPPER(resultado) IN ('MENOR_LD', 'MENOR_LQ')) AS total_censurados,
+    COUNT_IF(UPPER(resultado) = 'MENOR_LD') AS total_menor_ld,
+    ROUND(100.0 * COUNT_IF(UPPER(resultado) IN ('MENOR_LD', 'MENOR_LQ')) / NULLIF(COUNT(*), 0), 1) AS pct_censurados
+FROM lumina_logs_db.silver_sisagua_semestral;
