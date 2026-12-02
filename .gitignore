@@ -42,3 +42,7 @@ dist/
 .DS_Store
 .vscode/
 .idea/
+
+# Local Staging Parquet (Gold/Silver preview)
+gold_preview/
+*.parquet
