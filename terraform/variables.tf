@@ -26,6 +26,12 @@ variable "bucket_silver_name" {
   description = "Nome do Bucket S3 da camada Silver"
 }
 
+variable "bucket_gold_name" {
+  type        = string
+  default     = ""
+  description = "Nome do Bucket S3 da camada Gold"
+}
+
 variable "script_bucket_id" {
   type        = string
   description = "ID do Bucket S3 onde o script Python do Glue sera armazenado"
@@ -39,8 +45,8 @@ variable "schedule_expression" {
 
 variable "enable_s3_trigger" {
   type        = bool
-  default     = true
-  description = "Habilitar disparo automatico do Glue Job a partir de eventos do S3 Bronze"
+  default     = false
+  description = "Descontinuado: Glue Job e acionado diretamente pela Lambda de extracao via Boto3"
 }
 
 variable "glue_version" {
