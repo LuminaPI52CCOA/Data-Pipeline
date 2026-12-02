@@ -46,3 +46,6 @@ dist/
 # Local Staging Parquet (Gold/Silver preview)
 gold_preview/
 *.parquet
+
+# Local Slides Preview (HTML/PNG/JPG)
+slides_preview/
