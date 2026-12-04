@@ -24,16 +24,19 @@ on:
         type: string
         default: ""
       aws_access_key_id:
-        description: "AWS Access Key ID (Lab)"
-        required: true
+        description: "AWS Access Key ID (opcional se configurado nos Organization Secrets)"
+        required: false
+        default: ""
         type: string
       aws_secret_access_key:
-        description: "AWS Secret Access Key"
-        required: true
+        description: "AWS Secret Access Key (opcional se configurado nos Organization Secrets)"
+        required: false
+        default: ""
         type: string
       aws_session_token:
-        description: "AWS Session Token"
-        required: true
+        description: "AWS Session Token (opcional se configurado nos Organization Secrets)"
+        required: false
+        default: ""
         type: string
 
 jobs:
@@ -44,12 +47,12 @@ jobs:
       - name: Checkout do Repositorio
         uses: actions/checkout@v4
 
-      - name: Autenticar na AWS (Credenciais do Lab)
+      - name: Autenticar na AWS (Organization Secrets ou Inputs do Lab)
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id: ${{ inputs.aws_access_key_id }}
-          aws-secret-access-key: ${{ inputs.aws_secret_access_key }}
-          aws-session-token: ${{ inputs.aws_session_token }}
+          aws-access-key-id: ${{ inputs.aws_access_key_id || secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ inputs.aws_secret_access_key || secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ inputs.aws_session_token || secrets.AWS_SESSION_TOKEN }}
           aws-region: "us-east-1"
 
       - name: Empacotar e Atualizar Codigo da Lambda
