@@ -645,10 +645,13 @@ def load_clinical_data(
     mysql_password: str = None,
     sql_fallback_path: Path = None,
     force_fallback: bool = False,
+    mysql_ssl: bool = None,
 ):
     """Carrega dados clinicos reais do MySQL Lumina ou faz fallback para lumina.sql."""
     fallback_path = sql_fallback_path or DEFAULT_SQL_FALLBACK_PATH
     ref_date = date.today()
+    if mysql_ssl is None:
+        mysql_ssl = os.environ.get("DB_SSL", "").strip().lower() in ("1", "true", "yes", "on", "required")
     if not force_fallback:
         pw = mysql_password or _read_mysql_password()
         query_pac = (
@@ -670,15 +673,19 @@ def load_clinical_data(
         try:
             import pymysql  # type: ignore
 
-            conn = pymysql.connect(
-                host=mysql_host,
-                port=mysql_port,
-                user=mysql_user,
-                password=pw,
-                database=mysql_db,
-                charset="utf8mb4",
-                connect_timeout=3,
-            )
+            connect_kwargs = {
+                "host": mysql_host,
+                "port": mysql_port,
+                "user": mysql_user,
+                "password": pw,
+                "database": mysql_db,
+                "charset": "utf8mb4",
+                "connect_timeout": 3,
+            }
+            if mysql_ssl:
+                connect_kwargs["ssl"] = {"ssl_mode": "REQUIRED"}
+
+            conn = pymysql.connect(**connect_kwargs)
             try:
                 df_pac = pd.read_sql(query_pac, conn)
                 df_proc_raw = pd.read_sql(query_proc, conn)
@@ -1838,6 +1845,12 @@ def parse_args():
     parser.add_argument("--mysql-db", default=os.environ.get("MYSQL_DATABASE", "Lumina"))
     parser.add_argument("--mysql-user", default=os.environ.get("DB_USERNAME", "root"))
     parser.add_argument("--mysql-password", default=None)
+    parser.add_argument(
+        "--mysql-ssl",
+        action="store_true",
+        default=os.environ.get("DB_SSL", "").strip().lower() in ("1", "true", "yes", "on", "required"),
+        help="Ativa TLS (ssl_mode=REQUIRED) na conexao PyMySQL com Amazon RDS (tambem via DB_SSL=true).",
+    )
     parser.add_argument("--bucket-gold", default=None)
     parser.add_argument("--bucket-silver", default=None)
     parser.add_argument("--bucket-athena-results", default=None)
@@ -1859,6 +1872,7 @@ def main():
         mysql_user=args.mysql_user,
         mysql_password=args.mysql_password,
         sql_fallback_path=args.sql_fallback_path,
+        mysql_ssl=args.mysql_ssl,
     )
     df_correlacao = build_correlacao_agua_carie_df(df_fluoreto, df_pacientes, df_procedimentos)
     df_previsao = build_previsao_campanhas_df(df_fluoreto, df_correlacao)
