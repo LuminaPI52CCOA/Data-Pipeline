@@ -1,0 +1,212 @@
+name: "Data Pipeline Run (Lambda -> Glue -> Gold & Athena)"
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Sufixo de ambiente da Lambda e do Glue Job (ex: data, dev, prod)"
+        required: true
+        type: choice
+        default: "data"
+        options:
+          - "data"
+          - "dev"
+          - "prod"
+      run_seed_gold:
+        description: "Executar seed_gold_athena.py apos o Glue para popular todas as tabelas Gold e registrar no Athena"
+        required: false
+        type: boolean
+        default: true
+      aws_access_key_id:
+        description: "AWS Access Key ID (opcional se configurado nos Organization Secrets)"
+        required: false
+        default: ""
+        type: string
+      aws_secret_access_key:
+        description: "AWS Secret Access Key (opcional se configurado nos Organization Secrets)"
+        required: false
+        default: ""
+        type: string
+      aws_session_token:
+        description: "AWS Session Token (opcional se configurado nos Organization Secrets)"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  run-pipeline:
+    name: "Executar Pipeline (${{ inputs.environment }})"
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout do Repositorio Data-Pipeline
+        uses: actions/checkout@v4
+        with:
+          path: Data-Pipeline
+
+      - name: Checkout do Banco-de-dados (lumina.sql)
+        if: ${{ inputs.run_seed_gold }}
+        uses: actions/checkout@v4
+        with:
+          repository: "LuminaPI52CCOA/Banco-de-dados"
+          ref: "main"
+          path: Banco-de-dados
+
+      - name: Checkout do Back-end (evidencias de logs)
+        if: ${{ inputs.run_seed_gold }}
+        uses: actions/checkout@v4
+        with:
+          repository: "LuminaPI52CCOA/Back-end"
+          ref: "main"
+          path: Back-end
+          sparse-checkout: |
+            evidencias
+
+      - name: Autenticar na AWS (Organization Secrets ou Inputs do Lab)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ inputs.aws_access_key_id || secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ inputs.aws_secret_access_key || secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ inputs.aws_session_token || secrets.AWS_SESSION_TOKEN }}
+          aws-region: "us-east-1"
+
+      - name: Verificar Conta AWS Autenticada
+        run: |
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          echo "Conta AWS autenticada: $ACCOUNT_ID"
+          echo "ACCOUNT_ID=$ACCOUNT_ID" >> "$GITHUB_ENV"
+
+      - name: Disparar Lambda de Extracao SISAGUA
+        id: invoke_lambda
+        run: |
+          LAMBDA_NAME="lumina-extracao-sisagua-${{ inputs.environment }}"
+          GLUE_JOB_NAME="lumina-bronze-to-silver-${{ inputs.environment }}"
+          echo "Invocando Lambda: $LAMBDA_NAME..."
+
+          INVOKE_META=$(aws lambda invoke \
+            --function-name "$LAMBDA_NAME" \
+            --payload '{}' \
+            --cli-binary-format raw-in-base64-out \
+            lambda_response.json)
+
+          echo "Metadata da invocacao: $INVOKE_META"
+          echo "Resposta da Lambda:"
+          cat lambda_response.json
+          echo ""
+
+          if echo "$INVOKE_META" | grep -q '"FunctionError"'; then
+            echo "::error::A Lambda retornou FunctionError."
+            exit 1
+          fi
+
+          STATUS_CODE=$(jq -r '.statusCode // 0' lambda_response.json)
+          if [ "$STATUS_CODE" != "200" ]; then
+            echo "::error::Lambda retornou statusCode inesperado: $STATUS_CODE"
+            exit 1
+          fi
+
+          JOB_RUN_ID=$(jq -r '(.body | fromjson? // .) | .glue_job_run_id // empty' lambda_response.json)
+          RETURNED_JOB_NAME=$(jq -r '(.body | fromjson? // .) | .glue_job_name // empty' lambda_response.json)
+
+          if [ -n "$RETURNED_JOB_NAME" ]; then
+            GLUE_JOB_NAME="$RETURNED_JOB_NAME"
+          fi
+
+          if [ -z "$JOB_RUN_ID" ]; then
+            echo "Lambda nao retornou glue_job_run_id; iniciando Glue Job $GLUE_JOB_NAME diretamente..."
+            JOB_RUN_ID=$(aws glue start-job-run --job-name "$GLUE_JOB_NAME" --query JobRunId --output text)
+          fi
+
+          echo "glue_job_name=$GLUE_JOB_NAME" >> "$GITHUB_OUTPUT"
+          echo "glue_job_run_id=$JOB_RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "Glue Job em execucao: $GLUE_JOB_NAME (RunId: $JOB_RUN_ID)"
+
+      - name: Aguardar Conclusao do AWS Glue Job (Bronze -> Silver -> Gold)
+        run: |
+          JOB_NAME="${{ steps.invoke_lambda.outputs.glue_job_name }}"
+          RUN_ID="${{ steps.invoke_lambda.outputs.glue_job_run_id }}"
+          echo "Monitorando Glue Job $JOB_NAME (RunId: $RUN_ID)..."
+
+          for i in $(seq 1 60); do
+            STATE=$(aws glue get-job-run \
+              --job-name "$JOB_NAME" \
+              --run-id "$RUN_ID" \
+              --query "JobRun.JobRunState" \
+              --output text)
+            echo "[Tentativa $i/60] Estado do Glue Job: $STATE"
+
+            if [ "$STATE" = "SUCCEEDED" ]; then
+              echo "Glue Job finalizado com sucesso!"
+              exit 0
+            elif [ "$STATE" = "FAILED" ] || [ "$STATE" = "STOPPED" ] || [ "$STATE" = "TIMEOUT" ] || [ "$STATE" = "ERROR" ]; then
+              ERR_MSG=$(aws glue get-job-run \
+                --job-name "$JOB_NAME" \
+                --run-id "$RUN_ID" \
+                --query "JobRun.ErrorMessage" \
+                --output text)
+              echo "::error::Glue Job falhou ($STATE): $ERR_MSG"
+              exit 1
+            fi
+
+            sleep 15
+          done
+
+          echo "::error::Timeout aguardando conclusao do Glue Job."
+          exit 1
+
+      - name: Configurar Python 3.11 e Instalar Dependencias
+        if: ${{ inputs.run_seed_gold }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Popular Camada Gold Completa e Registrar Tabelas no Athena
+        if: ${{ inputs.run_seed_gold }}
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r Data-Pipeline/requirements.txt
+          python Data-Pipeline/src/seed_gold_athena.py \
+            --csv-path Data-Pipeline/src/lambda_extracao/data/sisagua_santo_andre_mensal_parametros_basicos_2026.csv \
+            --sql-fallback-path Banco-de-dados/lumina.sql \
+            --evidencias-dir Back-end/evidencias \
+            --region us-east-1
+
+      - name: Validar Contagem de Registros no Amazon Athena (lumina_logs_db)
+        run: |
+          python3 - <<'PY'
+          import os, time, boto3
+
+          account_id = os.environ["ACCOUNT_ID"]
+          output_loc = f"s3://lumina-sptech-athena-results-{account_id}/output/"
+          athena = boto3.client("athena", region_name="us-east-1")
+
+          tables = [
+              "gold_fluoreto_mensal_eta",
+              "gold_parametros_agua_resumo",
+              "gold_correlacao_agua_carie",
+              "gold_previsao_campanhas_preventivas",
+              "gold_telemetria_resumo",
+              "logs_silver_parquet",
+              "silver_sisagua_semestral",
+          ]
+
+          for tbl in tables:
+              q = f"SELECT COUNT(*) AS total FROM lumina_logs_db.{tbl}"
+              exec_id = athena.start_query_execution(
+                  QueryString=q,
+                  QueryExecutionContext={"Database": "lumina_logs_db"},
+                  ResultConfiguration={"OutputLocation": output_loc},
+              )["QueryExecutionId"]
+              while True:
+                  info = athena.get_query_execution(QueryExecutionId=exec_id)["QueryExecution"]
+                  st = info["Status"]["State"]
+                  if st in ("SUCCEEDED", "FAILED", "CANCELLED"):
+                      break
+                  time.sleep(1)
+              if st != "SUCCEEDED":
+                  print(f"[WARN] {tbl}: {st} - {info['Status'].get('StateChangeReason')}")
+              else:
+                  rows = athena.get_query_results(QueryExecutionId=exec_id)["ResultSet"]["Rows"]
+                  cnt = rows[1]["Data"][0].get("VarCharValue", "0") if len(rows) > 1 else "0"
+                  print(f"[OK] lumina_logs_db.{tbl}: {cnt} registros")
+          PY
