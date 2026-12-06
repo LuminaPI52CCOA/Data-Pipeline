@@ -17,6 +17,11 @@ on:
         required: false
         type: boolean
         default: true
+      skip_lambda_glue:
+        description: "Pular disparo da Lambda/Glue e rodar apenas seed Gold + validacao Athena"
+        required: false
+        type: boolean
+        default: false
       aws_access_key_id:
         description: "AWS Access Key ID (opcional se configurado nos Organization Secrets)"
         required: false
@@ -77,6 +82,7 @@ jobs:
           echo "ACCOUNT_ID=$ACCOUNT_ID" >> "$GITHUB_ENV"
 
       - name: Disparar Lambda de Extracao SISAGUA
+        if: ${{ !inputs.skip_lambda_glue }}
         id: invoke_lambda
         run: |
           LAMBDA_NAME="lumina-extracao-sisagua-${{ inputs.environment }}"
@@ -122,6 +128,7 @@ jobs:
           echo "Glue Job em execucao: $GLUE_JOB_NAME (RunId: $JOB_RUN_ID)"
 
       - name: Aguardar Conclusao do AWS Glue Job (Bronze -> Silver -> Gold)
+        if: ${{ !inputs.skip_lambda_glue }}
         run: |
           JOB_NAME="${{ steps.invoke_lambda.outputs.glue_job_name }}"
           RUN_ID="${{ steps.invoke_lambda.outputs.glue_job_run_id }}"

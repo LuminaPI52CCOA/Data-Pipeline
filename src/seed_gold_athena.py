@@ -218,7 +218,10 @@ def build_sisagua_gold_dataframes(csv_path: Path, enrich: bool = True):
     if not csv_path.exists():
         raise FileNotFoundError(f"Arquivo SISAGUA nao encontrado: {csv_path}")
 
-    df = pd.read_csv(csv_path, sep=";", encoding="utf-8-sig", dtype=str)
+    try:
+        df = pd.read_csv(csv_path, sep=";", encoding="utf-8-sig", dtype=str)
+    except UnicodeDecodeError:
+        df = pd.read_csv(csv_path, sep=";", encoding="latin-1", dtype=str)
     logger.info("CSV SISAGUA carregado: %d linhas de %s", len(df), csv_path.name)
 
     df_norm = pd.DataFrame(
