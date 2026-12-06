@@ -214,6 +214,36 @@ class TestSeedGoldAthena(unittest.TestCase):
             self.assertEqual(bucket_arg, "lumina-sptech-gold-test")
             self.assertEqual(key_arg, "sisagua/gold_fluoreto_mensal_eta/gold_fluoreto_mensal_eta_complemento.parquet")
 
+    def test_load_clinical_data_habilita_tls_com_db_ssl_true(self):
+        import pandas as pd
+        from unittest.mock import patch
+
+        fake_conn = MagicMock()
+        fake_pymysql = MagicMock()
+        fake_pymysql.connect.return_value = fake_conn
+
+        df_pac_mock = pd.DataFrame(
+            [{"id_cliente": 1, "bairro": "Centro", "cep": "09010000", "data_nascimento": "1990-05-15", "historico_carie": 0}]
+        )
+        df_proc_mock = pd.DataFrame(
+            [{"ano_referencia": 2026, "mes_referencia": 11, "bairro": "Centro", "data_nascimento": "1990-05-15", "id_consulta": 10}]
+        )
+
+        with patch.dict(os.environ, {"DB_SSL": "true"}, clear=False), patch.dict(
+            sys.modules, {"pymysql": fake_pymysql}
+        ), patch("pandas.read_sql", side_effect=[df_pac_mock, df_proc_mock]):
+            df_pac, df_proc = seed_gold_athena.load_clinical_data(
+                mysql_host="127.0.0.1",
+                mysql_port=3307,
+                mysql_user="lumina_user",
+                mysql_password="secret",
+            )
+
+        self.assertEqual(len(df_pac), 1)
+        self.assertEqual(len(df_proc), 1)
+        _, kwargs = fake_pymysql.connect.call_args
+        self.assertEqual(kwargs.get("ssl"), {"ssl_mode": "REQUIRED"})
+
 
 if __name__ == "__main__":
     unittest.main()
