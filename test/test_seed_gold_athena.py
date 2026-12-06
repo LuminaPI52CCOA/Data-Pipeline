@@ -175,6 +175,9 @@ class TestSeedGoldAthena(unittest.TestCase):
         self.assertTrue((olho_fut["fluoreto_previsto_mg_l"] < 0.55).any())
 
     def test_upload_preserving_glue_nao_apaga_part_files(self):
+        if not seed_gold_athena.DEFAULT_CSV_PATH.exists():
+            self.skipTest("CSV de Santo Andre nao disponivel neste ambiente.")
+
         with tempfile.TemporaryDirectory() as tmpdir:
             p_local = Path(tmpdir) / "gold_fluoreto_mensal_eta.parquet"
             df_flu, _ = seed_gold_athena.build_sisagua_gold_dataframes(
